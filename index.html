@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0,maximum-scale=1,user-scalable=no">
+<title>合成 EVAN</title>
+<meta name="description" content="合成 EVAN 小游戏，打开即玩。">
+<meta name="theme-color" content="#fce4ec">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/matter-js@0.19.0/build/matter.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#fce4ec;font-family:system-ui,-apple-system}
+#wrap{max-width:420px;margin:0 auto;position:relative}
+#title{text-align:center;font-size:32px;padding:16px 0}
+.txt-cn{color:#222}
+.txt-evan{font-family:'Caveat',cursive;font-size:42px;color:#c2185b}
+#gameCanvas{width:100%;background:#f8e0e7;display:block}
+#ui-bar{display:flex;justify-content:space-between;padding:8px 12px;font-size:18px}
+#startBtn{width:100%;padding:14px;font-size:20px;border:none;background:#d81b60;color:#fff;border-radius:12px;margin:8px 0}
+#gameOverMask{position:absolute;inset:0;background:rgba(0,0,0,0.6);color:#fff;display:none;flex-direction:column;align-items:center;justify-content:center}
+#restartBtn{padding:12px 24px;font-size:18px;border-radius:8px;border:none;margin-top:16px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="title">
+    <span class="txt-cn">合成 </span>
+    <span class="txt-evan">EVAN</span>
+  </div>
+  <div id="ui-bar">
+    <div>分数：<span id="scoreVal">0</span></div>
+    <div>最高：<span id="bestVal">0</span></div>
+  </div>
+  <canvas id="gameCanvas"></canvas>
+  <button id="startBtn">开始游戏</button>
+  <div id="gameOverMask">
+    <h2>游戏结束</h2>
+    <button id="restartBtn">重新开始</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const restartBtn = document.getElementById('restartBtn');
+const gameOverMask = document.getElementById('gameOverMask');
+const scoreEl = document.getElementById('scoreVal');
+const bestEl = document.getElementById('bestVal');
+
+// 画布适配
+function resizeCanvas(){
+  const w = Math.min(window.innerWidth,420);
+  const h = w * 1.7;
+  canvas.width = w; canvas.height = h;
+}
+resizeCanvas();
+window.addEventListener('resize',resizeCanvas);
+
+// ========== 配置项 ==========
+const CONFIG = {
+  deathLineY: 130,       // 死亡警戒线Y
+  radiusList:[22,26,30,34,38,42,46,50,54,58], // lv1‑lv10半径
+  gravity: 0.8,
+  borderWidth:16
+};
+// 音频映射：合成出对应等级播放音频，null=不播放
+const AUDIO_MAP = {
+  1:null,2:null,3:null,4:null,5:null,
+  6:"s6.mp3",   // 小兔子乖乖
+  7:"s4.mp3",   // 好不好
+  8:"s4.mp3",   // 好不好
+  9:"s2.mp3",   // 笑
+  10:null       // 8、10你后续自己补填文件名
+};
+const AUDIO_FAIL = "fail.mp3"; // 游戏结束专属音频
+
+// ========== 全局状态 ==========
+let engine,world;
+let gameRunning = false;
+let score = 0;
+let bestScore = 0;
+try { bestScore = Number(localStorage.getItem("mergeEvanBest") || 0); } catch (e) { bestScore = 0; }
+bestEl.innerText = bestScore;
+
+let currentDropBall = null; // 待下落球（顶部悬停）
+let unlockedLv = new Set([1,2,3]); // 初始解锁1,2,3；合成后解锁新等级
+let ballList = [];
+let mergingSet = new Set();
+
+// 音频控制：新音频打断正在播放的，触摸屏幕停止合成音频
+let currentMergeAudio = null;
+const audioPool = {};
+function getAudio(src){
+  if(!audioPool[src]) audioPool[src] = new Audio(src);
+  return audioPool[src];
+}
+// 播放合成音频：抢占，停止上一个
+function playMergeAudio(src){
+  if(!src) return;
+  try{
+    if(currentMergeAudio){
+      currentMergeAudio.pause();
+      currentMergeAudio.currentTime = 0;
+    }
+    const aud = getAudio(src);
+    aud.currentTime = 0;
+    aud.play().catch(e=>{});
+    currentMergeAudio = aud;
+  }catch(e){}
+}
+// 停止当前合成音频（触屏触发）
+function stopMergeAudio(){
+  if(currentMergeAudio){
+    currentMergeAudio.pause();
+    currentMergeAudio.currentTime = 0;
+    currentMergeAudio = null;
+  }
+}
+// 播放结束音（独立，不受抢占）
+function playFailAudio(){
+  const aud = getAudio(AUDIO_FAIL);
+  aud.currentTime=0; aud.play().catch(e=>{});
+}
+
+// 图片资源预加载
+const imgList = [];
+for(let i=1;i<=10;i++){
+  const img = new Image();
+  img.src = `lv${i}.png`;
+  imgList.push(img);
+}
+
+// ========== 物理初始化 ==========
+function initPhysics(){
+  engine = Matter.Engine.create();
+  world = engine.world;
+  engine.world.gravity.y = CONFIG.gravity;
+  Matter.Engine.clear(engine);
+  ballList = [];
+  unlockedLv = new Set([1,2,3]);
+  mergingSet.clear();
+
+  // 四周墙壁
+  const w = canvas.width, h=canvas.height;
+  const bw = CONFIG.borderWidth;
+  const walls = [
+    Matter.Bodies.rectangle(w/2, h+bw/2, w, bw, {isStatic:true}),
+    Matter.Bodies.rectangle(-bw/2, h/2, bw, h, {isStatic:true}),
+    Matter.Bodies.rectangle(w+bw/2, h/2, bw, h, {isStatic:true})
+  ];
+  Matter.World.add(world,walls);
+
+  // 碰撞监听：同级合成
+  Matter.Events.on(engine,"collisionStart",ev=>{
+    const pairs = ev.pairs;
+    for(let p of pairs){
+      const a = p.bodyA, b = p.bodyB;
+      if(!a.level || !b.level) continue;
+      if(a.level!==b.level) continue;
+      if(mergingSet.has(a.id)||mergingSet.has(b.id)) continue;
+      const lv = a.level;
+      if(lv>=10) continue;
+
+      mergingSet.add(a.id); mergingSet.add(b.id);
+      const nx = (a.position.x + b.position.x)/2;
+      const ny = (a.position.y + b.position.y)/2;
+      const nextLv = lv+1;
+
+      // 销毁旧球
+      Matter.World.remove(world,[a,b]);
+      ballList = ballList.filter(it=>it.id!==a.id&&it.id!==b.id);
+
+      // 创建新合成球
+      const r = CONFIG.radiusList[nextLv-1];
+      const newBody = Matter.Bodies.circle(nx, ny, r, {restitution:0.25,friction:0.3});
+      newBody.level = nextLv;
+      Matter.World.add(world,newBody);
+      ballList.push(newBody);
+
+      // 解锁等级
+      unlockedLv.add(nextLv);
+
+      // 播放对应等级音频
+      const audioSrc = AUDIO_MAP[nextLv];
+      playMergeAudio(audioSrc);
+
+      // 加分
+      score += nextLv*10;
+      scoreEl.innerText = score;
+    }
+  });
+}
+
+// 在顶部生成待下落球（静态悬浮）
+function spawnNextBall(){
+  const unlockArr = Array.from(unlockedLv);
+  const pickLv = unlockArr[Math.floor(Math.random()*unlockArr.length)];
+  const r = CONFIG.radiusList[pickLv-1];
+  const bx = canvas.width/2;
+  const by = 80;
+  const body = Matter.Bodies.circle(bx,by,r,{isStatic:true});
+  body.level = pickLv;
+  Matter.World.add(world,body);
+  currentDropBall = body;
+}
+
+// 释放当前悬停球（取消static开始下落）
+function releaseBall(){
+  if(!currentDropBall) return;
+  Matter.Body.setStatic(currentDropBall,false);
+  ballList.push(currentDropBall);
+  currentDropBall = null;
+  setTimeout(()=>{if(gameRunning) spawnNextBall();},200);
+}
+
+// 游戏结束判定：有静止球越过死亡线
+function checkGameOver(){
+  for(const b of ballList){
+    if(b.position.y < CONFIG.deathLineY && Math.abs(b.velocity.y)<0.3){
+      return true;
+    }
+  }
+  return false;
+}
+
+// ========== 渲染循环 ==========
+function renderLoop(){
+  if(!gameRunning) return;
+  requestAnimationFrame(renderLoop);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // 绘制死亡线
+  ctx.strokeStyle="#ff4081";
+  ctx.lineWidth=2;
+  ctx.beginPath();
+  ctx.moveTo(0,CONFIG.deathLineY);
+  ctx.lineTo(canvas.width,CONFIG.deathLineY);
+  ctx.stroke();
+
+  // 绘制所有球体
+  const allBalls = [...ballList];
+  if(currentDropBall) allBalls.push(currentDropBall);
+  for(const b of allBalls){
+    const lv = b.level;
+    const img = imgList[lv-1];
+    const r = CONFIG.radiusList[lv-1];
+    ctx.save();
+    ctx.translate(b.position.x, b.position.y);
+    if(img.complete){
+      ctx.drawImage(img,-r,-r,r*2,r*2);
+    }else{
+      ctx.beginPath();
+      ctx.arc(0,0,r,0,Math.PI*2);
+      ctx.fillStyle="#f48fb1";
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 执行物理步进
+  Matter.Engine.update(engine, 1000/60);
+
+  // 检测游戏结束
+  if(checkGameOver()){
+    gameOver();
+    return;
+  }
+}
+
+function gameOver(){
+  gameRunning = false;
+  playFailAudio();
+  if(score>bestScore){
+    bestScore = score;
+    try { localStorage.setItem("mergeEvanBest",bestScore); } catch (e) {}
+    bestEl.innerText = bestScore;
+  }
+  gameOverMask.style.display="flex";
+}
+
+function startGame(){
+  gameOverMask.style.display="none";
+  score = 0; scoreEl.innerText=0;
+  initPhysics();
+  spawnNextBall();
+  gameRunning = true;
+  renderLoop();
+}
+
+// ========== 输入事件（触屏/鼠标，触摸立刻停止合成音频） ==========
+canvas.addEventListener("mousedown",()=>{
+  stopMergeAudio();
+  if(gameRunning) releaseBall();
+});
+canvas.addEventListener("touchstart",(e)=>{
+  e.preventDefault();
+  stopMergeAudio();
+  if(gameRunning) releaseBall();
+},{passive:false});
+
+startBtn.onclick = startGame;
+restartBtn.onclick = startGame;
+</script>
+</body>
+</html>
